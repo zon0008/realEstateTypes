@@ -1,0 +1,19 @@
+# 환경 변수 및 Streamlit Secrets (API 키 유출 방지)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# 로컬 API 응답 캐시 파일 및 폴더
+cache/*.csv
+cache/
+
+# 파이썬 캐시 및 가상환경
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS 임시 파일
+.DS_Store
+Thumbs.db

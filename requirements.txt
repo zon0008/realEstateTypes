@@ -1,0 +1,12 @@
+# 소액 경매 월세 유망 지역 분석 대시보드 필수 패키지 목록
+# 로컬 설치: pip install -r requirements.txt
+# Streamlit Community Cloud (Linux) 호환 안정 버전 기준
+
+PublicDataReader==1.1.1.post2
+pandas==2.2.3
+requests==2.32.3
+numpy>=1.26.0,<3.0.0
+streamlit>=1.50.0
+plotly>=5.20.0
+openpyxl>=3.1.2
+python-dotenv>=1.0.1
