@@ -1172,9 +1172,9 @@ def render_tab1_monthly_ranking(
             ),
             "최근 1개월 증감률(%)": st.column_config.NumberColumn("최근 1개월 증감률", format="%+.1f%%"),
             "네이버 부동산": st.column_config.LinkColumn(
-                "네이버 부동산 (월세)",
-                help="시/도 + 시/군/구 + 첫 번째 핵심 읍/면/동 + 주력 매물유형 월세 네이버 검색 바로가기",
-                display_text="매물 보기 🔗",
+                "네이버 지도 (위치)",
+                help="시/도 + 시/군/구 + 첫 번째 핵심 읍/면/동 위치가 바로 열리는 네이버 지도 링크",
+                display_text="지도 보기 🔗",
             ),
         },
     )

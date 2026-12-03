@@ -45,20 +45,8 @@ SCORE_WEIGHTS: Dict[str, float] = {
 
 
 # ====================================================================
-# 2. 네이버 부동산 바로가기 링크 생성 (크롤링 금지 원칙 준수)
+# 2. 네이버 지도 바로가기 링크 생성 (크롤링 금지 원칙 준수)
 # ====================================================================
-
-_NAVER_SEARCH_TYPE_MAP: Dict[str, str] = {
-    "A01": "소형아파트",
-    "소형 아파트": "소형아파트",
-    "아파트": "소형아파트",
-    "C03": "빌라",
-    "빌라(연립/다세대)": "빌라",
-    "빌라": "빌라",
-    "D02": "오피스텔",
-    "오피스텔": "오피스텔",
-}
-
 
 def _extract_primary_dong(dong_text: object) -> str:
     """
@@ -73,28 +61,6 @@ def _extract_primary_dong(dong_text: object) -> str:
     return primary
 
 
-def _resolve_naver_property_keyword(
-    property_type: Optional[str],
-    selected_types: Optional[List[str]] = None,
-) -> str:
-    """행의 주력 유형(또는 선택 유형)을 네이버 검색에 최적화된 매물 유형 키워드로 정규화합니다."""
-    raw = str(property_type or "").strip()
-    if raw in _NAVER_SEARCH_TYPE_MAP:
-        return _NAVER_SEARCH_TYPE_MAP[raw]
-    if "오피스텔" in raw:
-        return "오피스텔"
-    if "빌라" in raw or "연립" in raw or "다세대" in raw:
-        return "빌라"
-    if "아파트" in raw:
-        return "소형아파트"
-
-    if selected_types:
-        for code in ("D02", "C03", "A01"):
-            if code in selected_types:
-                return _NAVER_SEARCH_TYPE_MAP[code]
-    return "오피스텔"
-
-
 def build_naver_land_url(
     sido: str = "",
     sigungu: str = "",
@@ -103,26 +69,25 @@ def build_naver_land_url(
     selected_types: Optional[List[str]] = None,
 ) -> str:
     """
-    해당 행의 정확한 행정구역(`시/도` + `시/군/구` + 정제된 첫 번째 `읍/면/동`)과
-    매물 유형(`오피스텔` / `빌라` / `소형아파트`) + `월세` 조합으로
-    네이버 부동산 검색 결과 바로가기 URL을 생성합니다.
+    해당 행의 정확한 행정구역(`시/도` + `시/군/구` + 정제된 첫 번째 `읍/면/동`)으로
+    네이버 지도(`map.naver.com`) 위치 검색 URL을 생성합니다.
 
     - 복수 동(`"개금동, 가야동"`)은 `.split(",")[0].strip()`으로 첫 번째 핵심 동 1개만 사용합니다.
-    - 전국 중복 구 이름(`서구`, `남구`, `중구` 등) 오탐을 막기 위해 반드시 `시/도`를 맨 앞에 포함합니다.
+    - 지도에서 정확한 행정구역 위치가 바로 열리도록 매물 유형/거래 유형 문구 없이
+      행정구역 명칭(`시/도 시/군/구 읍/면/동`)만 인코딩해 전달합니다.
     """
     clean_sido = str(sido or "").strip()
     clean_sigungu = str(sigungu or "").strip()
     primary_dong = _extract_primary_dong(dong)
-    prop_keyword = _resolve_naver_property_keyword(property_type, selected_types)
 
-    query_parts = [
+    region_parts = [
         part
-        for part in (clean_sido, clean_sigungu, primary_dong, prop_keyword, "월세")
+        for part in (clean_sido, clean_sigungu, primary_dong)
         if part and part not in ("-", "미상", "nan", "None")
     ]
-    search_query = " ".join(query_parts)
-    encoded_query = urllib.parse.quote(search_query)
-    return f"https://search.naver.com/search.naver?query={encoded_query}"
+    region_query = " ".join(region_parts)
+    encoded_query = urllib.parse.quote(region_query)
+    return f"https://map.naver.com/p/search/{encoded_query}"
 
 
 def _attach_naver_land_urls(df: pd.DataFrame, selected_types: List[str]) -> pd.DataFrame:
