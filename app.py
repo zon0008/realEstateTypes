@@ -18,9 +18,12 @@ app.py
 
 from __future__ import annotations
 
+import json
 import os
+import uuid
 from datetime import datetime
-from typing import List, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import plotly.express as px
@@ -32,6 +35,7 @@ from analyzer import (
     SCORE_WEIGHTS,
     analyze_beopjeongdong,
     analyze_regions,
+    build_naver_land_url,
     compute_summary_metrics,
     enrich_with_sale_prices,
     export_analysis_to_excel,
@@ -39,14 +43,24 @@ from analyzer import (
     summarize_sale_prices,
 )
 from calculator import (
+    HOLDING_2Y_PLUS,
+    HOLDING_PERIOD_OPTIONS,
+    HOUSING_MULTI,
+    HOUSING_TAX_STATUS_OPTIONS,
+    RENTAL_TAX_COMPREHENSIVE,
+    RENTAL_TAX_METHOD_OPTIONS,
+    RENTAL_TAX_SEPARATE,
     REPAYMENT_EQUAL_INSTALLMENT,
     REPAYMENT_INTEREST_ONLY,
     REPAYMENT_OPTIONS,
+    SEPARATE_EXPENSE_OPTIONS,
     TAX_RATE_OPTIONS,
     build_funding_structure,
     build_interest_sensitivity_table,
+    calculate_after_tax_simulation,
     calculate_auction_roi,
     compute_target_winning_bid,
+    export_candidates_to_excel,
     format_krw_manwon,
 )
 from data_fetcher import (
@@ -155,8 +169,65 @@ st.markdown(
 
 
 # ====================================================================
-# 2. 법정동 코드 캐시 로더 및 세션 상태 초기화
+# 2. 법정동 코드 캐시 로더 · 입찰 후보 영구 저장소 · 세션 상태 초기화
 # ====================================================================
+
+SAVED_CANDIDATES_PATH = Path("./cache/saved_candidates.json")
+
+
+def load_saved_candidates(path: Path = SAVED_CANDIDATES_PATH) -> List[Dict[str, object]]:
+    """`./cache/saved_candidates.json`에 저장된 관심 입찰 후보 목록을 안전하게 불러옵니다."""
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_candidates_to_disk(
+    candidates: List[Dict[str, object]],
+    path: Path = SAVED_CANDIDATES_PATH,
+) -> None:
+    """관심 입찰 후보 목록을 `./cache/saved_candidates.json`에 자동 저장합니다."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(candidates, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def add_candidate_item(item: Dict[str, object]) -> None:
+    """새 입찰 후보를 세션 상태와 로컬 JSON 파일에 즉시 추가합니다."""
+    candidates: List[Dict[str, object]] = list(st.session_state.get("saved_candidates") or [])
+    entry = dict(item)
+    entry.setdefault("id", uuid.uuid4().hex[:10])
+    entry.setdefault("저장일시", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    candidates.append(entry)
+    st.session_state["saved_candidates"] = candidates
+    save_candidates_to_disk(candidates)
+
+
+def remove_candidate_item(item_id: str) -> None:
+    """선택한 ID의 후보를 세션 상태와 로컬 JSON 파일에서 삭제합니다."""
+    candidates: List[Dict[str, object]] = [
+        c for c in (st.session_state.get("saved_candidates") or []) if str(c.get("id")) != str(item_id)
+    ]
+    st.session_state["saved_candidates"] = candidates
+    save_candidates_to_disk(candidates)
+
+
+def clear_all_candidates() -> None:
+    """저장된 모든 관심 입찰 후보를 초기화하고 로컬 JSON 파일에도 반영합니다."""
+    st.session_state["saved_candidates"] = []
+    save_candidates_to_disk([])
+
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def cached_load_sigungu() -> pd.DataFrame:
@@ -165,7 +236,7 @@ def cached_load_sigungu() -> pd.DataFrame:
 
 
 def init_session_state() -> None:
-    """수집된 전월세·매매 데이터, 권역 메타정보 및 경매 수익률 계산기 상태를 초기화합니다."""
+    """수집된 전월세·매매 데이터, 권역 메타정보, 경매 계산기 및 입찰 후보함 상태를 초기화합니다."""
     defaults = {
         "raw_df": None,
         "fetch_stats": None,
@@ -187,10 +258,18 @@ def init_session_state() -> None:
         "calc_deposit": 1000,
         "calc_monthly_rent": 65.0,
         "calc_region_selector": "(직접 입력)",
+        "calc_linked_meta": None,
+        "calc_expected_sale_price": 13800,
+        "calc_candidate_region_name": "",
+        "calc_candidate_memo": "",
     }
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
+
+    # [탭 3] 관심 입찰 후보군 목록 (앱 재시작 시에도 ./cache/saved_candidates.json에서 자동 복원)
+    if "saved_candidates" not in st.session_state:
+        st.session_state["saved_candidates"] = load_saved_candidates()
 
 
 init_session_state()
@@ -892,13 +971,15 @@ else:
 
 
 # ====================================================================
-# 6. 메인 화면 2개 탭 구성 (탭 1: 월세 유망 지역 TOP 20 / 탭 2: 경매 수익률 계산기)
+# 6. 메인 화면 3개 탭 구성 (TOP 20 / 경매 수익률 계산기 / 내 입찰 후보 비교함)
 # ====================================================================
 
-tab1, tab2 = st.tabs(
+_saved_cnt = len(st.session_state.get("saved_candidates") or [])
+tab1, tab2, tab3 = st.tabs(
     [
         "📊 권역별 월세 유망 지역 TOP 20",
         "🧮 경매 실투자금 & 수익률 계산기",
+        f"📋 내 입찰 후보 비교함 ({_saved_cnt})",
     ]
 )
 
@@ -1179,6 +1260,84 @@ def render_tab1_monthly_ranking(
         },
     )
 
+    # 유망 지역을 관심 입찰 후보함에 원클릭 담기
+    if not active_top20.empty:
+        cand_options: List[str] = []
+        cand_row_map: Dict[str, pd.Series] = {}
+        for _, r in active_top20.iterrows():
+            dong_txt = str(r.get("읍/면/동", "")).strip()
+            region_full = (
+                f"{r['시/도']} {r['시/군/구']} {dong_txt}"
+                if dong_txt and dong_txt != "-"
+                else f"{r['시/도']} {r['시/군/구']}"
+            )
+            lbl = (
+                f"{int(r['순위'])}위 · {region_full} "
+                f"({r['주력 유형']} · 월세 {float(r['평균 월세(만원)']):.1f}만 / 보증금 {int(r['평균 보증금(만원)']):,}만)"
+            )
+            cand_options.append(lbl)
+            cand_row_map[lbl] = r
+
+        c_sel, c_btn = st.columns([3.6, 1.4], vertical_alignment="bottom")
+        with c_sel:
+            chosen_top_label = st.selectbox(
+                "⭐ 유망 지역을 후보함에 추가",
+                options=cand_options,
+                key="tab1_candidate_selector",
+                help="선택한 유망 지역의 거래건수·보증금·월세·평균 매매시세·네이버 지도 링크를 3번 탭(내 입찰 후보 비교함)에 저장합니다.",
+            )
+        with c_btn:
+            if st.button("⭐ 후보함 담기", key="tab1_add_candidate_btn", width="stretch"):
+                row_sel = cand_row_map[chosen_top_label]
+                dong_txt = str(row_sel.get("읍/면/동", "")).strip()
+                region_full = (
+                    f"{row_sel['시/도']} {row_sel['시/군/구']} {dong_txt}"
+                    if dong_txt and dong_txt != "-"
+                    else f"{row_sel['시/도']} {row_sel['시/군/구']}"
+                )
+                raw_sale = row_sel.get("평균 매매 시세(만원)")
+                sale_val = (
+                    round(float(raw_sale), 0)
+                    if raw_sale is not None and not pd.isna(raw_sale) and float(raw_sale) > 0
+                    else None
+                )
+                raw_bid = row_sel.get("추천 목표 낙찰가(시세 75% 기준, 만원)")
+                bid_val = (
+                    round(float(raw_bid), 0)
+                    if raw_bid is not None and not pd.isna(raw_bid) and float(raw_bid) > 0
+                    else None
+                )
+                raw_yield = row_sel.get("시세 대비 월세 수익률(%)")
+                yield_str = (
+                    f"{float(raw_yield):.2f}%"
+                    if raw_yield is not None and not pd.isna(raw_yield)
+                    else "-"
+                )
+                dep_val = int(row_sel["평균 보증금(만원)"])
+                rent_val = round(float(row_sel["평균 월세(만원)"]), 1)
+
+                add_candidate_item(
+                    {
+                        "출처": f"TOP 20 ({unit_short})",
+                        "지역명": region_full,
+                        "주택유형": str(row_sel["주력 유형"]),
+                        "월세거래건수": int(row_sel["월세 거래건수"]),
+                        "평균매매시세(만원)": sale_val,
+                        "목표낙찰가(만원)": bid_val,
+                        "실투자금(만원)": None,
+                        "평균보증금(만원)": dep_val,
+                        "평균월세(만원)": rent_val,
+                        "월세/보증금": f"{rent_val:.1f}만 / {dep_val:,}만",
+                        "세전월순수익(만원)": None,
+                        "세후월순수익(만원)": None,
+                        "연수익률(%)": yield_str,
+                        "예상세후매도차익(만원)": None,
+                        "메모": f"월세 활성도 {float(row_sel['월세 활성도 점수']):.1f}점 · 거래 {int(row_sel['월세 거래건수']):,}건",
+                        "네이버지도": str(row_sel["네이버 부동산"]),
+                    }
+                )
+                st.success(f"✅ **{region_full}**을(를) `📋 내 입찰 후보 비교함`에 담았습니다!")
+
     with st.expander("ℹ️ '월세 활성도 종합 점수' 산출 방식 보기"):
         st.markdown(
             f"""
@@ -1315,38 +1474,61 @@ def render_tab2_auction_calculator(top20_sigungu_df: pd.DataFrame) -> None:
             has_sale = raw_sale is not None and not pd.isna(raw_sale) and float(raw_sale) > 0
             sale_val = float(raw_sale) if has_sale else None
             sale_str = f"매매 {format_krw_manwon(sale_val)}" if has_sale else "매매 거래 없음"
+            dong_txt = str(row.get("읍/면/동", "")).strip()
+            region_full = (
+                f"{row['시/도']} {row['시/군/구']} {dong_txt}"
+                if dong_txt and dong_txt != "-"
+                else f"{row['시/도']} {row['시/군/구']}"
+            )
 
             opt_label = (
                 f"{int(row['순위'])}위 · {row['시/도']} {row['시/군/구']} "
                 f"({sale_str} / 보증금 {int(row['평균 보증금(만원)']):,}만 / 월세 {float(row['평균 월세(만원)']):.1f}만)"
             )
             market_options.append(opt_label)
-            market_lookup[opt_label] = (
-                sale_val,
-                int(row["평균 보증금(만원)"]),
-                round(float(row["평균 월세(만원)"]), 1),
-            )
+            market_lookup[opt_label] = {
+                "sale_val": sale_val,
+                "deposit": int(row["평균 보증금(만원)"]),
+                "monthly_rent": round(float(row["평균 월세(만원)"]), 1),
+                "region_name": region_full,
+                "property_type": str(row.get("주력 유형", "")),
+                "tx_count": int(row.get("월세 거래건수", 0)),
+                "naver_map_url": str(row.get("네이버 부동산", "")),
+            }
 
         # 탭 1 권역 변경 등으로 기존 선택값이 목록에서 사라진 경우 안전 초기화
         if st.session_state.get("calc_region_selector") not in market_options:
             st.session_state["calc_region_selector"] = "(직접 입력)"
+            st.session_state["calc_linked_meta"] = None
 
         def _on_select_market_region() -> None:
             chosen = st.session_state.get("calc_region_selector", "(직접 입력)")
             if chosen in market_lookup:
-                avg_sale, avg_dep, avg_rent = market_lookup[chosen]
-                st.session_state["calc_deposit"] = int(avg_dep)
-                st.session_state["calc_monthly_rent"] = float(avg_rent)
+                meta = market_lookup[chosen]
+                avg_sale = meta["sale_val"]
+                st.session_state["calc_deposit"] = int(meta["deposit"])
+                st.session_state["calc_monthly_rent"] = float(meta["monthly_rent"])
                 st.session_state["calc_market_price"] = avg_sale
+                st.session_state["calc_linked_meta"] = meta
+                st.session_state["calc_candidate_region_name"] = str(meta["region_name"])
                 # 매매 시세가 있으면 (평균 매매 시세 × 목표 낙찰가율) 자동 세팅, 없으면 기본 12,000만 원 유지
                 ratio = float(st.session_state.get("calc_target_bid_ratio", 75))
-                st.session_state["calc_winning_bid"] = compute_target_winning_bid(
+                new_bid = compute_target_winning_bid(
                     market_price=avg_sale,
                     target_bid_ratio=ratio,
                     default_bid=12000,
                 )
+                st.session_state["calc_winning_bid"] = new_bid
+                # 세후 시뮬레이터 예상 매도가 기본값도 연동 시세(또는 낙찰가 × 1.15)로 자동 동기화
+                st.session_state["calc_expected_sale_price"] = (
+                    int(round(avg_sale))
+                    if avg_sale is not None and avg_sale > 0
+                    else int(round(new_bid * 1.15 / 10.0) * 10)
+                )
             else:
                 st.session_state["calc_market_price"] = None
+                st.session_state["calc_linked_meta"] = None
+                st.session_state["calc_candidate_region_name"] = ""
 
         st.selectbox(
             "📍 조회된 유망 지역 평균 시세 불러오기 (선택 시 매매 시세·목표 낙찰가·보증금·월세 자동 반영)",
@@ -1648,9 +1830,344 @@ def render_tab2_auction_calculator(top20_sigungu_df: pd.DataFrame) -> None:
             "※ 실제 경락잔금대출 한도는 감정가·낙찰가·KB시세 및 개인 DSR/LTV 규제에 따라 달라질 수 있습니다."
         )
 
+    # --- 4) 세후 실질 수익률 & 보유·임대·양도세 시뮬레이터 (접이식 패널) ---
+    st.markdown("---")
+    default_sale_anchor = (
+        int(round(float(current_market_price)))
+        if has_active_market
+        else int(round(float(winning_bid) * 1.15 / 10.0) * 10)
+    )
+    sale_anchor_sig = (int(winning_bid), round(float(current_market_price), 1) if has_active_market else None)
+    if st.session_state.get("calc_sale_anchor_sig") != sale_anchor_sig:
+        st.session_state["calc_expected_sale_price"] = max(1000, default_sale_anchor)
+        st.session_state["calc_sale_anchor_sig"] = sale_anchor_sig
+
+    with st.expander("🧾 세후 실질 수익률 & 보유·양도세 시뮬레이터", expanded=True):
+        t_col1, t_col2, t_col3 = st.columns(3, gap="medium")
+
+        with t_col1:
+            housing_tax_status = st.radio(
+                "🏠 주택 수 / 과세 유형",
+                options=HOUSING_TAX_STATUS_OPTIONS,
+                index=1,
+                key="tax_housing_status",
+                help="1주택(공시가격 12억 이하 추정)은 월세·2년 이상 보유 양도세 비과세 요건을 검토합니다.",
+            )
+
+        with t_col2:
+            rental_tax_method = st.radio(
+                "💼 임대소득세 과세 방식",
+                options=RENTAL_TAX_METHOD_OPTIONS,
+                index=0,
+                key="tax_rental_method",
+            )
+            sep_expense_rate = 0.50
+            sep_basic_deduction = 200.0
+            comp_tax_rate_pct = 15.0
+
+            if rental_tax_method == RENTAL_TAX_SEPARATE:
+                sep_opt = st.selectbox(
+                    "필요경비율 · 기본공제 선택",
+                    options=list(SEPARATE_EXPENSE_OPTIONS.keys()),
+                    index=0,
+                    key="tax_separate_option",
+                )
+                sep_expense_rate = SEPARATE_EXPENSE_OPTIONS[sep_opt]["expense_rate"]
+                sep_basic_deduction = SEPARATE_EXPENSE_OPTIONS[sep_opt]["basic_deduction"]
+            else:
+                comp_tax_rate_pct = float(
+                    st.slider(
+                        "종합소득세 한계세율 (%)",
+                        min_value=6,
+                        max_value=45,
+                        value=15,
+                        step=1,
+                        key="tax_comp_rate",
+                        help="타 근로·사업소득과 합산 적용되는 예상 한계세율 구간을 선택하세요.",
+                    )
+                )
+
+        with t_col3:
+            expected_sale_price = st.number_input(
+                "🏷️ 예상 매도가 (만 원)",
+                min_value=1000,
+                max_value=300000,
+                step=100,
+                key="calc_expected_sale_price",
+                help="기본값은 연동된 평균 매매 시세 또는 목표 낙찰가 × 1.15입니다.",
+            )
+            st.caption(f"적용 매도가: **{format_krw_manwon(expected_sale_price)}**")
+            holding_period = st.selectbox(
+                "📆 예상 보유 기간 (양도세율)",
+                options=HOLDING_PERIOD_OPTIONS,
+                index=2,
+                key="tax_holding_period",
+            )
+
+        tax_sim = calculate_after_tax_simulation(
+            calc_result=calc,
+            housing_tax_status=housing_tax_status,
+            rental_tax_method=rental_tax_method,
+            expense_rate=sep_expense_rate,
+            basic_deduction=sep_basic_deduction,
+            comprehensive_tax_rate_pct=comp_tax_rate_pct,
+            expected_sale_price=expected_sale_price,
+            holding_period=holding_period,
+        )
+
+        if tax_sim["separate_limit_exceeded"]:
+            st.warning(
+                f"⚠️ 연간 월세 합계({tax_sim['annual_rent']:,.0f}만 원)가 분리과세 한도(2,000만 원)를 초과하므로 "
+                "실제 신고 시 **종합과세** 대상이 될 수 있습니다."
+            )
+
+        st.markdown("##### 📊 세후 실질 수익성 & 매도 차익 요약")
+        tm1, tm2, tm3, tm4 = st.columns(4)
+        with tm1:
+            st.metric(
+                label="💵 세후 월 순수익",
+                value=f"{tax_sim['after_tax_monthly_net']:+.1f}만 원",
+                delta=f"세전 대비 -{tax_sim['monthly_total_tax']:.2f}만 원 (세금 차감)",
+                delta_color="normal" if tax_sim["after_tax_monthly_net"] >= 0 else "inverse",
+            )
+        with tm2:
+            st.metric(
+                label="🚀 세후 연 수익률 (ROI)",
+                value=str(tax_sim["after_tax_roi_display"]),
+                delta=f"세후 연 {tax_sim['after_tax_annual_net']:+,.1f}만 원",
+                delta_color="normal"
+                if (calc["is_no_cash"] or (tax_sim["after_tax_roi_percent"] or 0) >= 0)
+                else "inverse",
+            )
+        with tm3:
+            st.metric(
+                label="🏛️ 월 환산 보유·임대세",
+                value=f"{tax_sim['monthly_total_tax']:.2f}만 원",
+                delta=(
+                    f"재산세 연 {tax_sim['annual_property_tax']:.1f}만 · "
+                    f"임대세 연 {tax_sim['annual_rental_tax']:.1f}만"
+                ),
+                delta_color="off",
+            )
+        with tm4:
+            st.metric(
+                label="💎 매도 시 예상 세후 순차익",
+                value=format_krw_manwon(float(tax_sim["after_tax_sale_gain"])),
+                delta=(
+                    f"세전 {tax_sim['gross_sale_gain']:+,.0f}만 - "
+                    f"양도세 {tax_sim['capital_gains_tax']:,.1f}만"
+                ),
+                delta_color="normal" if float(tax_sim["after_tax_sale_gain"]) >= 0 else "inverse",
+            )
+
+        st.caption(
+            f"📌 추정 공시가격(낙찰가 60%): **{format_krw_manwon(float(tax_sim['official_price']))}** · "
+            f"{tax_sim['rental_tax_note']} · 양도세 기준: {tax_sim['applied_cgt_label']}"
+        )
+        st.caption(
+            "※ 본 세금 계산은 의사결정 참고용 간이 추정치이며, 실제 세액은 공시가격·등록임대 여부·타 소득 합산에 따라 달라집니다."
+        )
+
+    # --- 5) 현재 시뮬레이션 조건을 관심 입찰 후보함에 저장 ---
+    st.markdown("##### 📌 관심 입찰 후보함에 현재 시뮬레이션 저장")
+    linked_meta = st.session_state.get("calc_linked_meta") or {}
+
+    s_col1, s_col2, s_col3 = st.columns([1.4, 2.2, 1.4], vertical_alignment="bottom")
+    with s_col1:
+        custom_region_input = st.text_input(
+            "📍 후보 지역명 / 물건명",
+            placeholder="예: 서울특별시 관악구 남현동",
+            key="calc_candidate_region_name",
+            help="상단에서 유망 지역을 불러온 경우 자동 입력되며 직접 수정할 수 있습니다.",
+        )
+    with s_col2:
+        candidate_memo = st.text_input(
+            "📝 한 줄 입찰 메모",
+            placeholder="예: 사당역 도보 5분, 2회 유찰 시 입찰",
+            key="calc_candidate_memo",
+        )
+    with s_col3:
+        if st.button(
+            "📌 현재 시뮬레이션 조건을 입찰 후보함에 저장",
+            type="primary",
+            key="tab2_save_candidate_btn",
+            width="stretch",
+        ):
+            save_region_name = (custom_region_input or "").strip() or "직접 입력 물건"
+            save_prop_type = str(linked_meta.get("property_type") or tax_type)
+            save_tx_count = linked_meta.get("tx_count")
+            save_map_url = str(linked_meta.get("naver_map_url") or "").strip()
+            if not save_map_url and save_region_name != "직접 입력 물건":
+                save_map_url = build_naver_land_url(sido=save_region_name)
+
+            add_candidate_item(
+                {
+                    "출처": "경매 수익률 계산기",
+                    "지역명": save_region_name,
+                    "주택유형": save_prop_type,
+                    "월세거래건수": save_tx_count,
+                    "평균매매시세(만원)": round(float(current_market_price), 0) if has_active_market else None,
+                    "목표낙찰가(만원)": round(float(calc["winning_bid"]), 0),
+                    "실투자금(만원)": round(float(calc["actual_investment"]), 1),
+                    "평균보증금(만원)": round(float(calc["deposit"]), 0),
+                    "평균월세(만원)": round(float(calc["monthly_rent"]), 1),
+                    "월세/보증금": f"{float(calc['monthly_rent']):.1f}만 / {int(round(float(calc['deposit']))):,}만",
+                    "세전월순수익(만원)": round(float(calc["monthly_net_income"]), 1),
+                    "세후월순수익(만원)": round(float(tax_sim["after_tax_monthly_net"]), 1),
+                    "연수익률(%)": str(tax_sim["after_tax_roi_display"]),
+                    "예상세후매도차익(만원)": round(float(tax_sim["after_tax_sale_gain"]), 1),
+                    "메모": (candidate_memo or "").strip() or f"LTV {ltv_ratio}% · 금리 {interest_rate:.1f}% · {housing_tax_status}",
+                    "네이버지도": save_map_url,
+                }
+            )
+            st.success(f"✅ **{save_region_name}** 시뮬레이션 조건을 `📋 내 입찰 후보 비교함`에 저장했습니다!")
+
+
+def render_tab3_candidate_box() -> None:
+    """
+    [탭 3] 관심 입찰 후보군 비교함 화면을 렌더링합니다.
+    - 1번 탭(유망 지역 TOP 20) 및 2번 탭(경매 수익률 계산기)에서 저장한 후보들을
+      한눈에 비교하고, 개별 삭제 · 전체 초기화 · 엑셀(.xlsx) 다운로드를 제공합니다.
+    """
+    st.subheader("📋 내 입찰 후보 비교함")
+    st.caption(
+        "유망 지역 TOP 20과 경매 수익률·세후 시뮬레이션에서 담은 관심 물건들을 나란히 비교합니다. "
+        "(후보 목록은 `./cache/saved_candidates.json`에 자동 저장되어 앱 재시작 후에도 유지됩니다.)"
+    )
+
+    candidates: List[Dict[str, object]] = list(st.session_state.get("saved_candidates") or [])
+
+    if not candidates:
+        st.info(
+            "📭 아직 저장된 입찰 후보가 없습니다.\n\n"
+            "- **1번 탭 (`📊 권역별 월세 유망 지역 TOP 20`)**: 표 하단의 **`⭐ 후보함 담기`** 버튼으로 관심 지역을 담아보세요.\n"
+            "- **2번 탭 (`🧮 경매 실투자금 & 수익률 계산기`)**: 수익률·세후 시뮬레이션 후 **`📌 현재 시뮬레이션 조건을 입찰 후보함에 저장`** 버튼으로 조건과 메모를 저장해 보세요."
+        )
+        return
+
+    cand_df = pd.DataFrame(candidates)
+    expected_cols = [
+        "id",
+        "저장일시",
+        "출처",
+        "지역명",
+        "주택유형",
+        "목표낙찰가(만원)",
+        "실투자금(만원)",
+        "월세/보증금",
+        "세전월순수익(만원)",
+        "세후월순수익(만원)",
+        "연수익률(%)",
+        "예상세후매도차익(만원)",
+        "메모",
+        "네이버지도",
+    ]
+    for col in expected_cols:
+        if col not in cand_df.columns:
+            cand_df[col] = None
+
+    # 상단 요약 KPI 카드 (4열)
+    valid_after_net = pd.to_numeric(cand_df["세후월순수익(만원)"], errors="coerce").dropna()
+    valid_actual_inv = pd.to_numeric(cand_df["실투자금(만원)"], errors="coerce").dropna()
+    valid_rent = pd.to_numeric(cand_df.get("평균월세(만원)"), errors="coerce").dropna()
+
+    c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+    with c_m1:
+        st.metric("📌 저장된 입찰 후보", f"{len(cand_df)}건")
+    with c_m2:
+        best_net_str = f"{float(valid_after_net.max()):+.1f}만 원" if not valid_after_net.empty else "-"
+        st.metric("🏆 최고 세후 월 순수익", best_net_str)
+    with c_m3:
+        min_inv_str = format_krw_manwon(float(valid_actual_inv.min())) if not valid_actual_inv.empty else "-"
+        st.metric("💰 최저 실투자금", min_inv_str)
+    with c_m4:
+        avg_rent_str = f"{float(valid_rent.mean()):.1f}만 원" if not valid_rent.empty else "-"
+        st.metric("💵 후보 평균 월세", avg_rent_str)
+
+    st.markdown("---")
+
+    display_cols = [
+        "지역명",
+        "주택유형",
+        "목표낙찰가(만원)",
+        "실투자금(만원)",
+        "월세/보증금",
+        "세후월순수익(만원)",
+        "연수익률(%)",
+        "예상세후매도차익(만원)",
+        "메모",
+        "네이버지도",
+        "출처",
+        "저장일시",
+    ]
+
+    st.dataframe(
+        cand_df[display_cols],
+        width="stretch",
+        hide_index=True,
+        height=min(520, 80 + len(cand_df) * 38),
+        column_config={
+            "지역명": st.column_config.TextColumn("지역명", width="medium"),
+            "주택유형": st.column_config.TextColumn("주택유형", width="medium"),
+            "목표낙찰가(만원)": st.column_config.NumberColumn("목표낙찰가", format="%,.0f만원"),
+            "실투자금(만원)": st.column_config.NumberColumn("실투자금", format="%,.1f만원"),
+            "월세/보증금": st.column_config.TextColumn("월세 / 보증금", width="medium"),
+            "세후월순수익(만원)": st.column_config.NumberColumn("세후 월 순수익", format="%+.1f만원"),
+            "연수익률(%)": st.column_config.TextColumn("연 수익률 (ROI)", width="small"),
+            "예상세후매도차익(만원)": st.column_config.NumberColumn("세후 매도차익", format="%+,.0f만원"),
+            "메모": st.column_config.TextColumn("메모", width="large"),
+            "네이버지도": st.column_config.LinkColumn(
+                "네이버 지도",
+                help="해당 입찰 후보 지역의 네이버 지도 위치 바로가기",
+                display_text="지도 보기 🔗",
+            ),
+            "출처": st.column_config.TextColumn("저장 출처", width="small"),
+            "저장일시": st.column_config.TextColumn("저장일시", width="small"),
+        },
+    )
+
+    st.markdown("---")
+
+    # 개별 삭제 · 전체 초기화 · 엑셀 다운로드 컨트롤 바
+    mgmt_col1, mgmt_col2, mgmt_col3, mgmt_col4 = st.columns([2.6, 1.1, 1.1, 1.8], vertical_alignment="bottom")
+
+    del_options: List[str] = []
+    del_id_map: Dict[str, str] = {}
+    for idx, c in enumerate(candidates, start=1):
+        cid = str(c.get("id", idx))
+        label = f"#{idx} · {c.get('지역명', '-')} ({c.get('주택유형', '-')} · {c.get('저장일시', '')})"
+        del_options.append(label)
+        del_id_map[label] = cid
+
+    with mgmt_col1:
+        chosen_del = st.selectbox(
+            "🗑️ 삭제할 후보 선택",
+            options=del_options,
+            key="tab3_delete_selector",
+        )
+    with mgmt_col2:
+        if st.button("🗑️ 선택 삭제", key="tab3_delete_one_btn", width="stretch"):
+            remove_candidate_item(del_id_map[chosen_del])
+            st.rerun()
+    with mgmt_col3:
+        if st.button("🧹 전체 초기화", key="tab3_clear_all_btn", width="stretch"):
+            clear_all_candidates()
+            st.rerun()
+    with mgmt_col4:
+        cand_excel_bytes = export_candidates_to_excel(candidates)
+        cand_filename = f"내_입찰후보_비교표_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+        st.download_button(
+            label="📥 입찰 후보 비교표 엑셀(.xlsx) 다운로드",
+            data=cand_excel_bytes,
+            file_name=cand_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            width="stretch",
+        )
+
 
 # ====================================================================
-# 7. 각 탭 실행 및 탭 1 -> 탭 2 유망 지역 시세 데이터 연동
+# 7. 각 탭 실행 및 탭 1 -> 탭 2 -> 탭 3 데이터 연동
 # ====================================================================
 
 with tab1:
@@ -1662,5 +2179,9 @@ with tab1:
 
 with tab2:
     render_tab2_auction_calculator(top20_sigungu_for_calc)
+
+with tab3:
+    render_tab3_candidate_box()
+
 
 
